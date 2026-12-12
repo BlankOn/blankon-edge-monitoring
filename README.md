@@ -21,7 +21,7 @@ Nothing is bundled in the image: each service is downloaded when it is installed
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring-offline_0.6.4_amd64.deb
+sudo apt install ./build/blankon-edge-monitoring-offline_0.6.5_amd64.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```

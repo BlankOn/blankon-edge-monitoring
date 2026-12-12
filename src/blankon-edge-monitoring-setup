@@ -279,7 +279,7 @@ free_port() {  # free_port PREFERRED FALLBACK...: first port nobody listens on
 	for p; do port_busy "$p" || { echo "$p"; return; }; done
 	echo "$1"
 }
-random_string() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-12}"; }
+random_string() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${1:-12}" || true; }
 # Uptime Kuma's own account setup refuses "too weak" passwords: fewer than 8
 # characters or fewer than two kinds (lowercase, uppercase, digits, others).
 # Setup does not; kuma_create_user writes such an account another way.
