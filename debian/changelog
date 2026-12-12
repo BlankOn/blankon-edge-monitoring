@@ -1,3 +1,12 @@
+blankon-edge-monitoring (0.6.3) sinambung; urgency=medium
+
+  * Fix: installing MRTG failed at "configuring snmpd" (exit 141) when
+    no SNMP community existed yet. random_string piped tr into head -c,
+    so tr died of SIGPIPE and, with set -e and pipefail, aborted the
+    install job. random_string now ignores that status.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Sun, 13 Dec 2026 07:00:00 +0700
+
 blankon-edge-monitoring (0.6.2) sinambung; urgency=medium
 
   * Version bump. No change in the setup tool since 0.5.4.
