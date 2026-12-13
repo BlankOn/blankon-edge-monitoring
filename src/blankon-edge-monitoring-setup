@@ -39,6 +39,14 @@ MIKHMON_SAVED=/var/lib/blankon-mikhmon/saved
 
 UNBOUND_CONF=/etc/unbound/unbound.conf.d/blankon-edge-monitoring.conf
 UNBOUND_FOR_PIHOLE="127.0.0.1#5335"
+UNBOUND_DOT_DEFAULT="1.1.1.1@853#cloudflare-dns.com 1.0.0.1@853#cloudflare-dns.com 9.9.9.9@853#dns.quad9.net 149.112.112.112@853#dns.quad9.net"
+CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+# Set while Unbound's upstream should be detected again (auto mode, no
+# working uplink yet); blankon-unbound-detect.timer then retries.
+UNBOUND_PENDING=/var/lib/blankon-edge-monitoring/unbound-detect.pending
+UNBOUND_DETECT_TIMER=blankon-unbound-detect.timer
+# One upstream change at a time: the timer's detection and a setup job.
+UNBOUND_LOCK=/run/blankon-edge-monitoring/unbound.lock
 
 # ntop publishes no BlankOn packages; BlankOn 12 has Debian 13's libraries.
 NTOP_REPO=https://packages.ntop.org/apt-stable
@@ -69,10 +77,14 @@ SERVICES="mikhmon kuma pihole ntopng unbound fail2ban cloudflared docker mrtg"
 
 # Saved between runs in $STATE. OURS_PKGS: archive packages this tool
 # installed (only those are ever removed again).
-STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION MRTG_PORT MRTG_TARGETS MIKHMON_PORT MIKHMON_VERSION UNBOUND_MODE UNBOUND_IFACE NTOPNG_PORT NTOPNG_IFACES F2B_MAXRETRY F2B_BANTIME F2B_IGNORE DOCKER_USERS OURS_PKGS"
+STATE_VARS="PIHOLE_PORT PIHOLE_IFACE KUMA_PORT KUMA_VERSION MRTG_PORT MRTG_TARGETS MIKHMON_PORT MIKHMON_VERSION UNBOUND_MODE UNBOUND_IFACE UNBOUND_UPSTREAM UNBOUND_USING UNBOUND_WHY UNBOUND_DOT NTOPNG_PORT NTOPNG_IFACES F2B_MAXRETRY F2B_BANTIME F2B_IGNORE DOCKER_USERS OURS_PKGS"
 PIHOLE_PORT="" PIHOLE_IFACE="" KUMA_PORT="" KUMA_VERSION=""
 MRTG_PORT="" MRTG_TARGETS="" MIKHMON_PORT="" MIKHMON_VERSION="" OURS_PKGS=""
 UNBOUND_MODE="" UNBOUND_IFACE="" NTOPNG_PORT="" NTOPNG_IFACES=""
+# Unbound's upstream: UNBOUND_UPSTREAM is the setting (auto, recursive or
+# dot), UNBOUND_USING what is written now (recursive or dot) and
+# UNBOUND_WHY why; UNBOUND_DOT the DNS-over-TLS servers (ADDRESS@PORT#NAME).
+UNBOUND_UPSTREAM="" UNBOUND_USING="" UNBOUND_WHY="" UNBOUND_DOT=""
 F2B_MAXRETRY="" F2B_BANTIME="" F2B_IGNORE="" DOCKER_USERS=""
 KUMA_PKGS="" MRTG_PKGS=""  # 0.1.0 state files kept these per service
 
@@ -98,7 +110,8 @@ usage() {
 Usage: blankon-edge-monitoring-setup [--status]
 
 Without options, opens the setup interface (needs root).
-  --status   print the state of each service and exit
+  --status          print the state of each service and exit
+  --unbound-detect  choose Unbound's upstream again (run by blankon-unbound-detect.timer)
 EOF
 }
 
@@ -156,7 +169,7 @@ svc_desc() {
 }
 svc_needs() {  # packages a service uses (from the archive unless noted)
 	case $1 in
-		unbound) echo unbound dns-root-data ;;
+		unbound) echo unbound dns-root-data ca-certificates ;;
 		kuma) echo nodejs npm iputils-ping ;;
 		ntopng) echo ntopng ;;  # from ntop's repository; Redis etc. come as dependencies
 		mikhmon) echo lighttpd php-cgi php-cli ;;
@@ -228,6 +241,7 @@ svc_info() {  # what the status line shows: the address, or a short state
 			if [ "$UNBOUND_MODE" = lan ]; then echo "DNS on $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")) port 53"
 			else echo "DNS on $UNBOUND_FOR_PIHOLE, for Pi-hole"; fi
 			;;
+		unbound-upstream) echo "upstream: $(upstream_name "${UNBOUND_USING:-recursive}") (${UNBOUND_UPSTREAM:-auto}${UNBOUND_WHY:+: $UNBOUND_WHY})" ;;
 		fail2ban)
 			n=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Currently banned/ {print $NF}')
 			echo "SSH guarded${n:+, $n banned now}"
@@ -1425,10 +1439,36 @@ add_apt_source() {  # add_apt_source LIST KEYRING KEYFILE LINE...: a signed repo
 
 pihole_uses_unbound() { grep -qF "$UNBOUND_FOR_PIHOLE" < <(ftl_get dns.upstreams); }
 
-unbound_write_conf() {
+upstream_name() {
+	case $1 in
+		recursive) echo "recursive (asks the root servers)" ;;
+		dot) echo "DNS-over-TLS" ;;
+		auto) echo "automatic" ;;
+	esac
+}
+
+# Other Unbound files that forward "." (a hand-made DNS-over-TLS fix, for
+# one): two forward-zone "." make unbound-checkconf fail, and the upstream
+# is this tool's to choose, so they are set aside.
+unbound_foreign_forwards() {
+	local f
+	for f in "$(dirname "$UNBOUND_CONF")"/*.conf; do
+		[ -f "$f" ] && [ "$f" != "$UNBOUND_CONF" ] || continue
+		grep -qE '^[[:space:]]*forward-zone:' "$f" && grep -qE '^[[:space:]]*name:[[:space:]]*"?\."?[[:space:]]*$' "$f" && echo "$f"
+	done
+	return 0
+}
+
+unbound_write_conf() {  # unbound_write_conf [recursive|dot]: write and check; the previous files come back if the check fails
+	local using=${1:-${UNBOUND_USING:-recursive}} f aside=()
 	install -d -m 755 "$(dirname "$UNBOUND_CONF")"
+	if [ "$using" = dot ] && [ ! -f "$CA_BUNDLE" ]; then
+		echo "$CA_BUNDLE is missing (ca-certificates): DNS-over-TLS cannot verify its servers"
+		return 1
+	fi
 	{
 		echo "# Written by blankon-edge-monitoring-setup; change it there (Change settings)."
+		echo "# Upstream: $using${UNBOUND_UPSTREAM:+ (setting: $UNBOUND_UPSTREAM)}"
 		echo "server:"
 		if [ "$UNBOUND_MODE" = lan ]; then
 			cat <<EOF
@@ -1461,56 +1501,218 @@ EOF
     private-address: fd00::/8
     private-address: fe80::/10
 EOF
+		# DNS-over-TLS, for networks that answer every port 53 query
+		# themselves (recursion then fails). Unbound still validates DNSSEC.
+		if [ "$using" = dot ]; then
+			echo "    tls-cert-bundle: $CA_BUNDLE"
+			printf 'forward-zone:\n    name: "."\n    forward-tls-upstream: yes\n'
+			for f in ${UNBOUND_DOT:-$UNBOUND_DOT_DEFAULT}; do echo "    forward-addr: $f"; done
+		fi
 	} > "$UNBOUND_CONF.new"
+	if [ -f "$UNBOUND_CONF" ]; then cp -p "$UNBOUND_CONF" "$UNBOUND_CONF.prev"; else rm -f "$UNBOUND_CONF.prev"; fi
 	mv "$UNBOUND_CONF.new" "$UNBOUND_CONF"
+	for f in $(unbound_foreign_forwards); do
+		mv "$f" "$f.disabled-by-blankon-edge-monitoring"
+		aside+=("$f")
+	done
 	# The DNSSEC root key is made from dns-root-data on Unbound's first start;
 	# unbound-checkconf wants it already.
 	if [ ! -e /var/lib/unbound/root.key ] && [ -x /usr/libexec/unbound-helper ]; then
 		/usr/libexec/unbound-helper root_trust_anchor_update || true
 	fi
-	unbound-checkconf
+	if ! unbound-checkconf; then
+		echo "unbound-checkconf failed: the previous settings are kept"
+		if [ -f "$UNBOUND_CONF.prev" ]; then mv "$UNBOUND_CONF.prev" "$UNBOUND_CONF"; else rm -f "$UNBOUND_CONF"; fi
+		for f in "${aside[@]}"; do mv "$f.disabled-by-blankon-edge-monitoring" "$f"; done
+		return 1
+	fi
+	rm -f "$UNBOUND_CONF.prev"
+	for f in "${aside[@]}"; do
+		echo "set aside $f (it forwarded \".\" too)"
+		job_note "$f also forwarded \".\" (a DNS-over-TLS setting made by hand?). It is renamed to $(basename "$f").disabled-by-blankon-edge-monitoring: Unbound's upstream is chosen in this tool now (Change settings, Unbound)."
+	done
+	return 0
 }
 
-dns_probe() {  # dns_probe ADDRESS PORT: the reply header to an A query for example.com, e.g. "42 42 81 80"
-	timeout 4 bash -c 'exec 3<>"/dev/udp/$1/$2"
-		printf "\x42\x42\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01" >&3
-		head -c 4 <&3' _ "$1" "$2" 2>/dev/null | od -An -tx1 | xargs
+dns_query() {  # dns_query ADDRESS PORT NAME [tcp]: the reply's first 4 bytes (id, flags), e.g. "42 42 81 80"; empty if none
+	local q="" l n
+	for l in ${3//./ }; do q+=$(printf '\\x%02x' "${#l}")$l; done
+	q="\x42\x42\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00$q\x00\x00\x01\x00\x01"
+	if [ "${4:-}" = tcp ]; then
+		n=$(printf '%b' "$q" | wc -c)
+		q=$(printf '\\x%02x\\x%02x' $((n >> 8)) $((n & 255)))$q
+		timeout "${DNS_TIMEOUT:-4}" bash -c 'exec 3<>"/dev/tcp/$1/$2"; printf "%b" "$3" >&3; head -c 6 <&3 | tail -c 4' _ "$1" "$2" "$q"
+	else
+		timeout "${DNS_TIMEOUT:-4}" bash -c 'exec 3<>"/dev/udp/$1/$2"; printf "%b" "$3" >&3; head -c 4 <&3' _ "$1" "$2" "$q"
+	fi 2>/dev/null | od -An -tx1 | xargs
+}
+dns_rcode() {  # dns_rcode HEADER: NOERROR, SERVFAIL, OTHER, or nothing (no reply)
+	[[ $1 =~ ^42\ 42\ [89a-f][0-9a-f]\ [0-9a-f]([0-9a-f])$ ]] || return 0
+	case ${BASH_REMATCH[1]} in 0) echo NOERROR ;; 2) echo SERVFAIL ;; *) echo OTHER ;; esac
 }
 
-# Unbound must answer. It need not resolve: it asks the root servers itself,
-# which an offline machine, a network that blocks outgoing DNS or a wrong
-# clock (DNSSEC) prevents. Then it answers SERVFAIL (81 82), the job goes
-# on and the user is told; it resolves once the machine gets online.
-unbound_wait() {
-	local addr=127.0.0.1 port=5335 i r answered=0
-	[ "$UNBOUND_MODE" = lan ] && port=53
-	for ((i = 0; i < 30; i++)); do
-		r=$(dns_probe "$addr" "$port")
-		[ "$r" = "42 42 81 80" ] && return 0
-		[[ $r == "42 42 81 8"? ]] && answered=1
+# Mobile carriers, some ISPs and hotspots answer every port 53 query
+# themselves, whatever address it was sent to; Unbound's iterative queries
+# then get recursive answers, every server looks lame and recursion fails.
+# 192.0.2.1 (TEST-NET-1) has no DNS server: any answer from it is such a
+# network.
+dns_intercepted() {
+	local i
+	for i in 1 2; do [ -n "$(DNS_TIMEOUT=3 dns_query 192.0.2.1 53 example.com)" ] && return 0; done
+	[ -n "$(DNS_TIMEOUT=3 dns_query 192.0.2.1 53 example.com tcp)" ]
+}
+
+# TLS certificates and DNSSEC signatures need a roughly right clock. This
+# script's date (the package's build date) is a floor for it.
+clock_plausible() { [ "$(date +%s)" -ge "$(stat -c %Y "$SELF" 2>/dev/null || echo 0)" ]; }
+
+unbound_addr() { if [ "$UNBOUND_MODE" = lan ]; then echo "127.0.0.1 53"; else echo "127.0.0.1 5335"; fi; }
+
+unbound_test() {  # unbound_test: 0 Unbound resolves, 1 it answers but cannot resolve, 2 it does not answer
+	local addr port i r last=""
+	read -r addr port < <(unbound_addr)
+	for ((i = 0; i < 20; i++)); do
+		r=$(dns_rcode "$(dns_query "$addr" "$port" example.com)")
+		[ "$r" = NOERROR ] && return 0
+		[ -n "$r" ] && last=$r
 		sleep 1
 	done
-	if [ "$answered" -eq 1 ]; then
-		echo "Unbound answers on $addr port $port but cannot resolve names (last reply header: ${r:-none})"
-		job_note "Unbound is running but cannot resolve names yet: it asks the internet's root DNS servers directly, and could not reach them. It starts resolving once this machine is online. If it is online, check that outgoing DNS (port 53) is allowed and that the clock is right (date)."
-		[ "$UNBOUND_MODE" = pihole ] && job_note "Pi-hole uses Unbound, so it cannot resolve names either until then."
-		return 0
-	fi
+	if [ -n "$last" ]; then echo "Unbound answers on $addr port $port but cannot resolve example.com ($last)"; return 1; fi
 	echo "Unbound does not answer on $addr port $port"
 	journalctl -u unbound.service -n 20 --no-pager -o cat || true
-	return 1
+	return 2
+}
+
+unbound_try() {  # unbound_try recursive|dot: write, restart and test (as unbound_test); 3 if the settings were refused
+	unbound_write_conf "$1" || return 3
+	systemctl restart unbound.service || return 2
+	unbound_test
+	local rc=$?
+	if [ "$rc" -eq 0 ]; then
+		# A validating resolver refuses this deliberately broken zone.
+		local addr port i r=""
+		read -r addr port < <(unbound_addr)
+		for ((i = 0; i < 5; i++)); do
+			r=$(dns_rcode "$(dns_query "$addr" "$port" dnssec-failed.org)")
+			[ -n "$r" ] && break
+		done
+		case $r in
+			SERVFAIL) echo "$1: example.com resolves, dnssec-failed.org is refused (DNSSEC validated)" ;;
+			"") echo "$1: example.com resolves; dnssec-failed.org got no answer in time" ;;
+			*) echo "$1: example.com resolves; dnssec-failed.org was not refused ($r): check DNSSEC" ;;
+		esac
+	fi
+	return "$rc"
+}
+
+# Choose and write Unbound's upstream for UNBOUND_UPSTREAM, restart Unbound
+# and test it; sets UNBOUND_USING and UNBOUND_WHY and saves them. Fails
+# only if Unbound does not answer at all or refuses its settings. When no
+# upstream works yet (offline, port 53 intercepted and 853 blocked, wrong
+# clock), it keeps recursive, leaves a note and, in auto mode, marks the
+# detection pending for blankon-unbound-detect.timer.
+unbound_lock() {  # unbound_lock [WAIT-SECONDS]: hold $UNBOUND_LOCK until this process ends
+	install -d -m 755 "$(dirname "$UNBOUND_LOCK")"
+	exec {UNBOUND_LOCK_FD}>"$UNBOUND_LOCK"
+	flock -w "${1:-300}" "$UNBOUND_LOCK_FD"
+}
+
+unbound_setup_upstream() {
+	local rc=0 pending=0 problem=""
+	if [ -z "${UNBOUND_LOCK_FD:-}" ] && ! unbound_lock 300; then
+		echo "another change of Unbound's upstream is still running"
+		return 1
+	fi
+	rm -f "$UNBOUND_PENDING"
+	case ${UNBOUND_UPSTREAM:-auto} in
+		recursive)
+			UNBOUND_USING=recursive UNBOUND_WHY="chosen in settings"
+			unbound_try recursive || rc=$?
+			[ "$rc" -eq 1 ] && problem="Unbound is set to recursive but cannot resolve names: it asks the root DNS servers on port 53 itself, and gets no usable answer. If this network answers port 53 queries itself (mobile hotspots and some ISPs do), choose DNS-over-TLS or automatic in Change settings, Unbound."
+			;;
+		dot)
+			UNBOUND_USING=dot UNBOUND_WHY="chosen in settings"
+			unbound_try dot || rc=$?
+			if [ "$rc" -eq 1 ]; then
+				problem="Unbound is set to DNS-over-TLS but cannot resolve names: its servers (port 853) do not answer."
+				clock_plausible || problem+=" The clock is wrong ($(date '+%F %R')), and TLS certificates need it right."
+			fi
+			;;
+		*)
+			echo "Unbound upstream: detecting"
+			if dns_intercepted; then
+				echo "port 53 is intercepted: 192.0.2.1, which has no DNS server, answered"
+				if ! clock_plausible; then
+					UNBOUND_USING=recursive UNBOUND_WHY="port 53 intercepted; DNS-over-TLS waits for the clock" pending=1
+					unbound_try recursive || rc=$?
+					problem="This network answers every DNS query on port 53 itself, so Unbound must use DNS-over-TLS, but the clock is wrong ($(date '+%F %R')). Unbound switches by itself once the clock is right."
+				else
+					UNBOUND_USING=dot UNBOUND_WHY="port 53 intercepted by the network"
+					unbound_try dot || rc=$?
+					if [ "$rc" -eq 1 ]; then
+						UNBOUND_USING=recursive UNBOUND_WHY="port 53 intercepted, 853 blocked" pending=1 rc=0
+						unbound_try recursive || rc=$?
+						problem="DNS uplink unusable: this network answers every DNS query on port 53 itself, and DNS-over-TLS (port 853) is blocked. Unbound cannot resolve names; it tries again every 5 minutes. Allow outgoing port 853 or use another uplink."
+					fi
+				fi
+			else
+				UNBOUND_USING=recursive UNBOUND_WHY="the root servers answer"
+				unbound_try recursive || rc=$?
+				if [ "$rc" -eq 1 ]; then
+					echo "recursion fails; trying DNS-over-TLS"
+					rc=0
+					if clock_plausible; then
+						UNBOUND_USING=dot UNBOUND_WHY="recursion fails on this network"
+						unbound_try dot || rc=$?
+					else
+						rc=1
+					fi
+					if [ "$rc" -eq 1 ]; then
+						UNBOUND_USING=recursive UNBOUND_WHY="no working uplink yet" pending=1 rc=0
+						unbound_try recursive || rc=$?
+						problem="Unbound is running but cannot resolve names yet: neither the root DNS servers (port 53) nor DNS-over-TLS servers (port 853) answer. Without internet access this is expected; Unbound chooses its upstream by itself once the machine is online (checked every 5 minutes). If it is online, check the firewall and that the clock is right (date)."
+					fi
+				fi
+			fi
+			;;
+	esac
+	# Not answering, or refused settings: a broken install, not a network problem.
+	[ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || return 1
+	echo "Unbound upstream: $UNBOUND_USING ($UNBOUND_WHY)"
+	if [ -n "$problem" ]; then
+		echo "$problem"
+		job_note "$problem"
+		[ "$UNBOUND_MODE" = pihole ] && job_note "Pi-hole uses Unbound, so it cannot resolve names either until then."
+	fi
+	[ "$pending" -eq 1 ] && touch "$UNBOUND_PENDING"
+	save_state
+	return 0
+}
+
+# blankon-edge-monitoring-setup --unbound-detect, run by
+# blankon-unbound-detect.timer while $UNBOUND_PENDING exists.
+unbound_detect_now() {
+	exec >>"$LOG" 2>&1
+	echo "=== $(date '+%F %T') Unbound upstream detection"
+	# A setup job changing Unbound decides the upstream itself.
+	unbound_lock 0 || { echo "setup is changing Unbound; skipped"; return 0; }
+	load_state  # as a job that held the lock may have left it
+	if ! is_installed unbound || [ "${UNBOUND_UPSTREAM:-auto}" != auto ] || [ ! -e "$UNBOUND_PENDING" ]; then
+		rm -f "$UNBOUND_PENDING"
+		echo "nothing to do"
+		return 0
+	fi
+	JOB_NOTES=/dev/null
+	unbound_setup_upstream
 }
 
 install_unbound() {
 	progress 2 "Unbound: installing"
 	apt_install unbound
-	progress 60 "Unbound: writing settings"
-	unbound_write_conf
-	save_state
+	progress 40 "Unbound: choosing its upstream (a minute)"
 	systemctl enable unbound.service
-	systemctl restart unbound.service
-	progress 80 "Unbound: looking up a name"
-	unbound_wait
+	unbound_setup_upstream
+	systemctl enable --now "$UNBOUND_DETECT_TIMER"
 	if is_installed pihole && [ "$UNBOUND_MODE" = pihole ] && ! pihole_uses_unbound; then
 		progress 90 "Pi-hole: using Unbound as upstream DNS"
 		PIHOLE_DNS=$UNBOUND_FOR_PIHOLE
@@ -1525,14 +1727,15 @@ uninstall_unbound() {
 		change_pihole_dns
 	fi
 	progress 10 "Unbound: stopping"
-	rm -f "$UNBOUND_CONF"
+	systemctl disable --now "$UNBOUND_DETECT_TIMER" || true
+	rm -f "$UNBOUND_CONF" "$UNBOUND_PENDING"
 	if pkg_listed unbound "$OURS_PKGS"; then
 		systemctl disable --now unbound.service || true
 	else
 		systemctl try-restart unbound.service || true  # the admin's own Unbound
 	fi
 	progress 30 "Unbound: removing packages"
-	UNBOUND_MODE="" UNBOUND_IFACE=""
+	UNBOUND_MODE="" UNBOUND_IFACE="" UNBOUND_UPSTREAM="" UNBOUND_USING="" UNBOUND_WHY="" UNBOUND_DOT=""
 	apt_remove unbound
 }
 
@@ -1879,11 +2082,8 @@ free_dns_port() {  # the install step of plan_dns_port
 }
 
 change_unbound_conf() {
-	progress 10 "Unbound: writing settings"
-	unbound_write_conf
-	save_state
-	systemctl restart unbound.service
-	unbound_wait
+	progress 10 "Unbound: writing settings and choosing its upstream"
+	unbound_setup_upstream
 }
 change_ntopng_conf() {
 	progress 10 "ntopng: writing settings"
@@ -2026,6 +2226,42 @@ screen_change_mikhmon() {
 	done
 }
 
+unbound_state_reload() {  # the upstream a job chose (jobs run in a subshell)
+	eval "$(grep -E '^UNBOUND_(UPSTREAM|USING|WHY|DOT)=' "$STATE" 2>/dev/null)"
+}
+
+screen_unbound_upstream() {
+	local old_up=$UNBOUND_UPSTREAM old_dot=$UNBOUND_DOT up v t ok
+	up=$(wt --title "Unbound: upstream" --notags --default-item "${UNBOUND_UPSTREAM:-auto}" --menu \
+"How Unbound looks names up. Recursive asks the root DNS servers on port 53 itself. Some networks (mobile hotspots, some ISPs) answer every port 53 query themselves, and recursion fails there: DNS-over-TLS (port 853) forwards to public resolvers instead. Unbound validates DNSSEC either way." 15 76 3 \
+		auto "Automatic: recursive, or DNS-over-TLS where needed" \
+		recursive "Recursive (root servers, port 53)" \
+		dot "DNS-over-TLS (port 853)") || return 0
+	if [ "$up" = dot ]; then
+		v=${UNBOUND_DOT:-$UNBOUND_DOT_DEFAULT}
+		while :; do
+			v=$(wt --title "Unbound: DNS-over-TLS servers" --inputbox \
+"Servers as ADDRESS@PORT#TLS-NAME, separated by spaces:" 9 76 "$v") || return 0
+			ok=1
+			for t in $v; do [[ $t =~ ^[0-9A-Fa-f.:]+@[0-9]+#[A-Za-z0-9.-]+$ ]] || ok=0; done
+			[ -n "$v" ] && [ "$ok" -eq 1 ] && break
+			msg "Invalid server" "Write each server as ADDRESS@PORT#TLS-NAME, e.g. 1.1.1.1@853#cloudflare-dns.com"
+		done
+		v=$(echo $v)
+		[ "$v" = "$UNBOUND_DOT_DEFAULT" ] && v=""
+		UNBOUND_DOT=$v
+	fi
+	UNBOUND_UPSTREAM=$up
+	run_job "Changing Unbound" change_unbound_conf
+	if [ $? -eq 0 ]; then
+		unbound_state_reload
+		change_done "Unbound" "Upstream: $(upstream_name "$UNBOUND_USING") (${UNBOUND_UPSTREAM}: $UNBOUND_WHY)."
+	else
+		UNBOUND_UPSTREAM=$old_up UNBOUND_DOT=$old_dot
+		unbound_state_reload
+	fi
+}
+
 screen_change_unbound() {
 	local c t old_mode old_if mode items
 	while :; do
@@ -2033,13 +2269,15 @@ screen_change_unbound() {
 		if [ "$UNBOUND_MODE" = lan ]; then t="network: $UNBOUND_IFACE ($(iface_ip "$UNBOUND_IFACE")) port 53"
 		else t="this machine: $UNBOUND_FOR_PIHOLE"; fi
 		items+=(mode "Answers on              $t")
+		items+=(upstream "Upstream                $(upstream_name "${UNBOUND_USING:-recursive}") (${UNBOUND_UPSTREAM:-auto})")
 		if is_installed pihole; then
 			pihole_uses_unbound && t=yes || t="no: $(pihole_current; echo "${PIHOLE_DNS// /, }")"
 			items+=(pihole "Pi-hole uses Unbound    $t")
 		fi
 		items+=(back "Back")
-		c=$(wt --title "Change Unbound" --notags --menu "Current settings of Unbound:" 13 76 3 "${items[@]}") || return 0
+		c=$(wt --title "Change Unbound" --notags --menu "Current settings of Unbound:${UNBOUND_WHY:+\n(upstream: $UNBOUND_WHY)}" 15 76 4 "${items[@]}") || return 0
 		case $c in
+			upstream) screen_unbound_upstream ;;
 			mode)
 				if is_installed pihole; then
 					msg "Unbound" "Pi-hole answers DNS on port 53, so Unbound serves only Pi-hole, on $UNBOUND_FOR_PIHOLE."
@@ -2061,6 +2299,7 @@ screen_change_unbound() {
 				UNBOUND_MODE=$mode
 				run_job "Changing Unbound" change_unbound_conf
 				if [ $? -eq 0 ]; then
+					unbound_state_reload
 					change_done "Unbound" "Unbound now answers $(svc_info unbound | sed 's/^DNS //')."
 				else
 					UNBOUND_MODE=$old_mode UNBOUND_IFACE=$old_if
@@ -2188,6 +2427,7 @@ status_text() {
 			is_enabled "$s" && line+="enabled,  " || line+="disabled, "
 			is_running "$s" && line+="running   " || line+="stopped   "
 			line+=$(svc_info "$s")
+			[ "$s" = unbound ] && line+=$'\n'"            $(svc_info unbound-upstream)"
 		fi
 		echo "$line"
 	done
@@ -2314,6 +2554,10 @@ screen_install() {
 	text+=$(accounts_text)
 	if pkg_listed pihole "$chosen"; then
 		text+="\n\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$PIHOLE_IFACE")."
+	fi
+	if pkg_listed unbound "$chosen"; then
+		unbound_state_reload
+		text+="\n\nUnbound $(svc_info unbound-upstream)."
 	fi
 	if pkg_listed unbound "$chosen" && [ "$UNBOUND_MODE" = lan ]; then
 		text+="\n\nPoint your devices (or your router's DHCP) at DNS $(iface_ip "$UNBOUND_IFACE")."
@@ -2483,6 +2727,7 @@ apply_network() {  # apply_network IFACE ADDRESS GATEWAY
 case ${1:-} in
 	-h|--help) usage; exit 0 ;;
 	--status) load_state; status_text; exit 0 ;;
+	--unbound-detect) load_state; unbound_detect_now; exit ;;
 	--apply-network) shift; apply_network "$@"; exit ;;
 	"") ;;
 	*) usage >&2; exit 2 ;;
