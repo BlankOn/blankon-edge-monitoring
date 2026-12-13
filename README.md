@@ -19,7 +19,7 @@ Nothing is bundled in the image: each service is downloaded when it is installed
 ## Use
 
 ```sh
-sudo apt install ./build/blankon-edge-monitoring_0.6.2_all.deb
+sudo apt install ./build/blankon-edge-monitoring_0.6.4_all.deb
 sudo blankon-edge-monitoring-setup
 blankon-edge-monitoring-setup --status   # plain-text status, no root needed
 ```
