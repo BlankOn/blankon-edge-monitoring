@@ -108,6 +108,32 @@ fetch "$PIHOLE_INSTALLER_URL" -o "$TMP/basic-install.sh"
 PIHOLE_PKGS=$(sed -n '/^PIHOLE_META_PACKAGE_CONTROL_APT=/,/^)/s/^Depends: //p' "$TMP/basic-install.sh" \
 	| tr ',' '\n' | sed 's/|.*//; s/ //g' | grep . | xargs)
 [ -n "$PIHOLE_PKGS" ] || { echo "Pi-hole's dependency list not found in its installer"; exit 1; }
+
+# Some of these names are virtual (Pi-hole asks for "awk", provided by mawk,
+# gawk and original-awk). Its pihole-meta package lets apt choose, but apt
+# refuses a virtual name with several providers when asked to install it,
+# and the closure below skips virtual names. Take one real provider
+# instead: the one a stock system has (Priority required or important,
+# mawk for awk), else the first.
+# apt-cache show exits 0, printing nothing, for a purely virtual name.
+pkg_info() { apt-cache show --no-all-versions "$1" 2>/dev/null; }
+is_real() { pkg_info "$1" | grep -q '^Package:'; }
+real_name() {  # real_name NAME: NAME, or the provider chosen for it
+	local p best="" prio
+	if is_real "$1"; then echo "$1"; return; fi
+	for p in $(apt-cache showpkg "$1" | sed -n '/^Reverse Provides:/,$p' | sed 1d | cut -d' ' -f1 | sort -u); do
+		is_real "$p" || continue
+		prio=$(pkg_info "$p" | sed -n 's/^Priority: //p')
+		case $prio in required|important) best=$p; break ;; esac
+		[ -n "$best" ] || best=$p
+	done
+	[ -n "$best" ] || { echo "no package provides $1" >&2; return 1; }
+	echo "virtual $1: bundling $best" >&2
+	echo "$best"
+}
+names=""
+for p in $PIHOLE_PKGS; do names+=" $(real_name "$p")" || exit 1; done
+PIHOLE_PKGS=${names# }
 echo "Pi-hole needs: $PIHOLE_PKGS"
 
 echo "== the dependency closure"
@@ -120,7 +146,7 @@ apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-br
 	| grep -v '^ ' | grep -v '^<' | sort -u > "$TMP/closure"
 : > "$TMP/real"
 while read -r p; do
-	apt-cache show --no-all-versions "$p" >/dev/null 2>&1 && echo "$p" >> "$TMP/real"
+	is_real "$p" && echo "$p" >> "$TMP/real"
 done < "$TMP/closure"
 echo "$(wc -l < "$TMP/real") packages"
 # Names some package depends on that no source provides: they would be left
