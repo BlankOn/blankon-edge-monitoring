@@ -30,6 +30,15 @@ DEST=/usr/share/blankon-edge-monitoring/offline  # where OUT is installed
 ARCH=$(dpkg --print-architecture)
 [ "$ARCH" = amd64 ] || { echo "only amd64 is bundled (FTL, Node.js modules)"; exit 1; }
 
+# The archive the bundle is taken from. It must be the one the installed
+# system uses (/etc/blankon/archive.conf, production): ntop's ntopng is built
+# for Debian 13 and needs libraries (libsnmp40t64, libsodium23) that a newer
+# archive, such as the one a package builder may use, no longer carries. Do
+# not take the builder's own sources here.
+ARCHIVE_URI=${BUNDLE_ARCHIVE_URI:-https://arsip.blankonlinux.id/sinambung/}
+ARCHIVE_SUITE=${BUNDLE_ARCHIVE_SUITE:-sinambung}
+ARCHIVE_AREAS=${BUNDLE_ARCHIVE_AREAS:-main restricted extras restricted-firmware}
+ARCHIVE_KEYRING=/usr/share/keyrings/blankon-archive-keyring.gpg
 NTOP_URL=https://packages.ntop.org/apt-stable/trixie
 CF_URL=https://pkg.cloudflare.com
 PIHOLE_INSTALLER_URL=https://install.pi-hole.net
@@ -65,16 +74,14 @@ fetch "$CF_URL/cloudflare-main.gpg" -o "$OUT/keys/cloudflare.gpg"
 # cloudflared get updates once the machine is online.
 
 echo "== package lists"
-# A private apt: this system's sources plus ntop's and Cloudflare's, its
+# A private apt: the production archive plus ntop's and Cloudflare's, its
 # own lists and cache, and an empty dpkg status, so the dependency closure
 # below counts nothing as installed.
 A=$TMP/apt
 install -d "$A/lists/partial" "$A/cache/archives/partial" "$A/sources.list.d"
 : > "$A/status"
-[ -f /etc/apt/sources.list ] && cp /etc/apt/sources.list "$A/sources.list" || : > "$A/sources.list"
-for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-	[ -f "$f" ] && cp "$f" "$A/sources.list.d/"
-done
+if [ -f "$ARCHIVE_KEYRING" ]; then ARCHIVE_OPT="signed-by=$ARCHIVE_KEYRING"; else ARCHIVE_OPT="trusted=yes"; fi
+echo "deb [$ARCHIVE_OPT] $ARCHIVE_URI $ARCHIVE_SUITE $ARCHIVE_AREAS" > "$A/sources.list"
 cat > "$A/sources.list.d/bundle.list" <<EOF
 deb [signed-by=$OUT/keys/ntop.gpg] $NTOP_URL/ x64/
 deb [signed-by=$OUT/keys/ntop.gpg] $NTOP_URL/ all/
@@ -116,9 +123,43 @@ while read -r p; do
 	apt-cache show --no-all-versions "$p" >/dev/null 2>&1 && echo "$p" >> "$TMP/real"
 done < "$TMP/closure"
 echo "$(wc -l < "$TMP/real") packages"
+# Names some package depends on that no source provides: they would be left
+# out of the bundle without a word, so say it.
+comm -23 "$TMP/closure" <(sort -u "$TMP/real") | sed 's/^/note: no package named /' >&2 || true
 (cd "$OUT/repo" && xargs -a "$TMP/real" apt-get download -qq)
 (cd "$OUT/repo" && apt-ftparchive packages . > Packages && gzip -9k Packages)
 echo "repo: $(du -sh "$OUT/repo" | cut -f1)"
+
+echo "== checking that the bundle installs on its own"
+# What setup will do on a machine with nothing installed: install every
+# service from repo/ alone. A dependency missing from the bundle fails the
+# build here instead of on the user's machine.
+V=$TMP/verify
+install -d "$V/lists/partial" "$V/cache/archives/partial"
+: > "$V/status"
+echo "deb [trusted=yes] file:$OUT/repo ./" > "$V/sources.list"
+cat > "$V/apt.conf" <<EOF
+Dir::State "$V";
+Dir::State::Lists "$V/lists";
+Dir::State::status "$V/status";
+Dir::Cache "$V/cache";
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+Dir::Etc::SourceList "$V/sources.list";
+Dir::Etc::SourceParts "/nonexistent";
+Debug::NoLocking "true";
+APT::Sandbox::User "$(id -un)";
+APT::Architecture "$ARCH";
+APT::Architectures { "$ARCH"; };
+EOF
+# shellcheck disable=SC2086
+if ! APT_CONFIG=$V/apt.conf apt-get update -qq ||
+	! APT_CONFIG=$V/apt.conf apt-get install -s --no-install-recommends $SERVICE_PKGS $PIHOLE_PKGS $SELF_PKGS >"$TMP/verify.out" 2>&1; then
+	tail -30 "$TMP/verify.out" >&2
+	echo "the bundle cannot install its own services (see above)" >&2
+	exit 1
+fi
+echo "ok"
 
 echo "== Pi-hole's repositories, FTL and blocklist"
 git clone -q --bare --single-branch --branch master https://github.com/pi-hole/pi-hole.git "$OUT/pihole/pi-hole.git"
