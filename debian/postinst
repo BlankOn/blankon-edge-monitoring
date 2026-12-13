@@ -1,0 +1,17 @@
+#!/bin/sh
+# Upgrading from a version that always made Unbound recursive: choose its
+# upstream again (blankon-unbound-detect.timer), which also sets aside a
+# hand-made forward-zone "." file.
+set -e
+STATE_DIR=/var/lib/blankon-edge-monitoring
+if [ "$1" = configure ] && [ -n "$2" ] && [ -f /etc/unbound/unbound.conf.d/blankon-edge-monitoring.conf ] &&
+	! grep -qs '^UNBOUND_UPSTREAM=' "$STATE_DIR/state"; then
+	touch "$STATE_DIR/unbound-detect.pending"
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || true
+		systemctl enable --now blankon-unbound-detect.timer >/dev/null 2>&1 || true
+		systemctl --no-block start blankon-unbound-detect.service >/dev/null 2>&1 || true
+	fi
+fi
+#DEBHELPER#
+exit 0

@@ -5,7 +5,7 @@
 set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
 	systemctl disable --now uptime-kuma.service blankon-mikhmon.service blankon-cloudflared.service blankon-mrtg.timer \
-		blankon-mrtg.service blankon-mrtg-web.service >/dev/null 2>&1 || true
+		blankon-mrtg.service blankon-mrtg-web.service blankon-unbound-detect.timer >/dev/null 2>&1 || true
 fi
 #DEBHELPER#
 exit 0

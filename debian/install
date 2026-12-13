@@ -7,4 +7,6 @@ src/conf/mrtg-lighttpd.conf usr/share/blankon-edge-monitoring
 src/units/blankon-mikhmon.service usr/lib/systemd/system
 src/conf/mikhmon-lighttpd.conf usr/share/blankon-edge-monitoring
 src/units/blankon-cloudflared.service usr/lib/systemd/system
+src/units/blankon-unbound-detect.service usr/lib/systemd/system
+src/units/blankon-unbound-detect.timer usr/lib/systemd/system
 offline-bundle/* usr/share/blankon-edge-monitoring/offline

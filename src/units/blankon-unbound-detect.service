@@ -1,0 +1,13 @@
+# Installed by blankon-edge-monitoring; started by blankon-unbound-detect.timer.
+# Chooses Unbound's upstream (recursive or DNS-over-TLS) again while the
+# last try found no working DNS uplink: installed offline, or upgraded from
+# a version without the choice.
+[Unit]
+Description=Choose Unbound's upstream once the network allows it
+After=network-online.target unbound.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/blankon-edge-monitoring/unbound-detect.pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/blankon-edge-monitoring-setup --unbound-detect
