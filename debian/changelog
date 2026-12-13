@@ -1,3 +1,17 @@
+blankon-edge-monitoring-offline (0.6.8) sinambung; urgency=medium
+
+  * Fix: installing Unbound failed ("Unbound does not answer on 127.0.0.1
+    port 5335") on a machine without internet access, which is what this
+    package is for. Unbound resolves by asking the root DNS servers itself,
+    so with no network (or outgoing DNS blocked, or a wrong clock) it
+    answers SERVFAIL, and setup took that as a broken install. Setup now
+    fails only if Unbound does not answer at all; if it answers but cannot
+    resolve, the install goes on and a note says it will resolve once the
+    machine is online.
+  * Setup: job steps can leave notes, shown after the job succeeds.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Mon, 14 Dec 2026 07:00:00 +0700
+
 blankon-edge-monitoring-offline (0.6.7) sinambung; urgency=medium
 
   * Fix: the package failed to build ("Package 'awk' has no installation
