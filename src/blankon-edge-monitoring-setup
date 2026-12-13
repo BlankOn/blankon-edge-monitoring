@@ -60,6 +60,7 @@ DOCKER_MARK=$STATE_DIR/docker.managed
 # before the image's 80-dhcp.network.
 NET_DIR=/etc/systemd/network
 NET_RESULT=/run/blankon-edge-monitoring/network.result
+JOB_NOTES=/run/blankon-edge-monitoring/job.notes  # see job_note
 SELF=$(readlink -f "$0")
 
 # The order of the lists, menus and questions: the four checked at first in
@@ -867,6 +868,10 @@ Use this address anyway?" 15 72 && break
 
 JOB_N=1 JOB_I=0 GAUGE_FD="" GAUGE_PID="" POLICY_MADE=0 JOB_TMP=""
 
+job_note() {  # job_note TEXT: shown to the user after the job, if it succeeds
+	printf '%s\n\n' "$1" >> "$JOB_NOTES"
+}
+
 progress() {  # progress PERCENT-OF-THIS-STEP TEXT
 	local pct=$(( (JOB_I * 100 + $1) / JOB_N ))
 	printf 'XXX\n%d\n%s\nXXX\n' "$pct" "$2" >&"$GAUGE_FD"
@@ -892,7 +897,8 @@ job_exit() {
 run_job() {  # run_job TITLE STEP...: each STEP is a function name
 	local title=$1 rc
 	shift
-	install -d -m 755 "$(dirname "$LOG")"
+	install -d -m 755 "$(dirname "$LOG")" "$(dirname "$JOB_NOTES")"
+	rm -f "$JOB_NOTES"
 	echo "=== $(date '+%F %T') $title: $*" >>"$LOG"
 	(
 		set -e
@@ -911,7 +917,12 @@ run_job() {  # run_job TITLE STEP...: each STEP is a function name
 		msg "$title failed" "Something went wrong. The last lines of $LOG:
 
 $(grep -v '^XXX' "$LOG" | tail -n 12 | cut -c1-70)" 22 76
+	elif [ -s "$JOB_NOTES" ]; then
+		local notes
+		notes=$(cat "$JOB_NOTES")
+		msg "$title: note" "$notes" $(( $(text_h "$notes" 70) + 6 )) 76
 	fi
+	rm -f "$JOB_NOTES"
 	return "$rc"
 }
 
@@ -1460,16 +1471,31 @@ EOF
 	unbound-checkconf
 }
 
-dns_probe() {  # dns_probe ADDRESS PORT: an A query for example.com gets a NOERROR answer
-	grep -q '42 42 81 80' < <(timeout 4 bash -c 'exec 3<>"/dev/udp/$1/$2"
+dns_probe() {  # dns_probe ADDRESS PORT: the reply header to an A query for example.com, e.g. "42 42 81 80"
+	timeout 4 bash -c 'exec 3<>"/dev/udp/$1/$2"
 		printf "\x42\x42\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01" >&3
-		head -c 4 <&3' _ "$1" "$2" 2>/dev/null | od -An -tx1)
+		head -c 4 <&3' _ "$1" "$2" 2>/dev/null | od -An -tx1 | xargs
 }
 
+# Unbound must answer. It need not resolve: it asks the root servers itself,
+# which an offline machine, a network that blocks outgoing DNS or a wrong
+# clock (DNSSEC) prevents. Then it answers SERVFAIL (81 82), the job goes
+# on and the user is told; it resolves once the machine gets online.
 unbound_wait() {
-	local addr=127.0.0.1 port=5335 i
+	local addr=127.0.0.1 port=5335 i r answered=0
 	[ "$UNBOUND_MODE" = lan ] && port=53
-	for ((i = 0; i < 30; i++)); do dns_probe "$addr" "$port" && return 0; sleep 1; done
+	for ((i = 0; i < 30; i++)); do
+		r=$(dns_probe "$addr" "$port")
+		[ "$r" = "42 42 81 80" ] && return 0
+		[[ $r == "42 42 81 8"? ]] && answered=1
+		sleep 1
+	done
+	if [ "$answered" -eq 1 ]; then
+		echo "Unbound answers on $addr port $port but cannot resolve names (last reply header: ${r:-none})"
+		job_note "Unbound is running but cannot resolve names yet: it asks the internet's root DNS servers directly, and could not reach them. It starts resolving once this machine is online. If it is online, check that outgoing DNS (port 53) is allowed and that the clock is right (date)."
+		[ "$UNBOUND_MODE" = pihole ] && job_note "Pi-hole uses Unbound, so it cannot resolve names either until then."
+		return 0
+	fi
 	echo "Unbound does not answer on $addr port $port"
 	journalctl -u unbound.service -n 20 --no-pager -o cat || true
 	return 1

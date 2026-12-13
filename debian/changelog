@@ -1,3 +1,15 @@
+blankon-edge-monitoring (0.6.5) sinambung; urgency=medium
+
+  * Fix: installing Unbound failed ("Unbound does not answer on 127.0.0.1
+    port 5335") when it could not reach the root DNS servers: outgoing DNS
+    blocked by the network, a wrong clock (DNSSEC), or no internet yet.
+    Unbound then answers SERVFAIL, which setup took as a broken install.
+    Setup now fails only if Unbound does not answer at all; otherwise the
+    install goes on and a note says why it cannot resolve yet.
+  * Setup: job steps can leave notes, shown after the job succeeds.
+
+ -- BlankOn Developers <blankon-dev@googlegroups.com>  Mon, 14 Dec 2026 07:00:00 +0700
+
 blankon-edge-monitoring (0.6.4) sinambung; urgency=medium
 
   * Setup UI: Ok/Cancel/Yes/No buttons stay English whatever the locale
